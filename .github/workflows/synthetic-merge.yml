@@ -1,0 +1,57 @@
+name: Synthetic merge properties
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/synthetic-merge.yml']
+permissions: {}
+jobs:
+  properties:
+    if: github.repository == 'SemperSupra/project-studio' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Check synthetic three-way decisions with reordered rows
+        shell: bash
+        run: |
+          set -eu
+          node <<'JS'
+          'use strict';
+          const assert=require('node:assert/strict');
+          const stats={cases:0,conflict:0,unchanged:0,preview:0,invalid:0};
+          function trial(a,b,c){
+            const lookup=new Map(c.map(row=>[row.id,row]));
+            if(lookup.size!==a.length||c.length!==a.length||a.some(x=>!lookup.has(x.id)))return 'invalid';
+            const original=new Map(a.map(x=>[x.id,x.value]));
+            let pending=false;
+            for(const live of b){
+              const was=original.get(live.id), next=lookup.get(live.id).value;
+              if(was===next||next===live.value)continue;
+              if(was!==live.value)return 'conflict';
+              pending=true;
+            }
+            return pending?'preview':'unchanged';
+          }
+          for(const label of ['Review','Prüfung','ตรวจ'])
+          for(const count of [2,17,250])
+          for(const current of [0,1,2])
+          for(const edited of [0,1,2])
+          for(const other of [false,true])
+          for(const mode of ['same','reverse','copy','drop']){
+            const base=Array.from({length:count},(_,id)=>({id,label,value:0}));
+            const live=structuredClone(base), incoming=structuredClone(base);
+            live[0].value=current;incoming[0].value=edited;
+            if(other)incoming[1].value=1;
+            if(mode==='reverse')incoming.reverse();
+            if(mode==='copy')incoming[1].id=0;
+            if(mode==='drop')incoming.pop();
+            const before=JSON.stringify([base,live,incoming]);
+            const got=trial(base,live,incoming);
+            const expected=['drop','copy'].includes(mode)?'invalid':
+              current*edited===2?'conflict':other||(!current&&edited)?'preview':'unchanged';
+            assert.equal(got,expected);
+            assert.equal(JSON.stringify([base,live,incoming]),before);
+            stats[got]++;stats.cases++;
+          }
+          assert.equal(stats.cases,648);
+          console.log(JSON.stringify(stats));
+          JS
