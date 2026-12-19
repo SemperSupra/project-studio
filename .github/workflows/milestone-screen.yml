@@ -1,0 +1,179 @@
+name: Synthetic milestone architecture screening
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/milestone-screen.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  screen:
+    if: github.repository == 'SemperSupra/project-studio' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        seed: [7349, 7350, 7351]
+    steps:
+      - name: Check synthetic projections and lost acknowledgments
+        env:
+          SEED: ${{ matrix.seed }}
+        run: |
+          cat > architecture.cjs <<'JS'
+          'use strict';
+          // Synthetic milestone architecture screening. No external files or packages.
+          // node architecture.cjs [seed] [--rows]   (--rows emits per-cell NDJSON before summary)
+          const assert = require('node:assert/strict');
+          const {performance} = require('node:perf_hooks');
+          const seed = Number(process.argv.slice(2).find(a => a !== '--rows') ?? 7349);
+          assert(Number.isSafeInteger(seed) && seed >= 0 && seed <= 0xffffffff);
+          let state = seed;
+          function random() {
+            state = (Math.imul(1664525, state) + 1013904223) >>> 0;
+            return state / 4294967296;
+          }
+          function shuffle(a) {
+            for (let i=a.length-1;i>0;i--) {
+              const j = Math.floor(random()*(i+1));
+              [a[i],a[j]] = [a[j],a[i]];
+            }
+            return a;
+          }
+          const encode = JSON.stringify;
+          const reopen = x => JSON.parse(encode(x));
+          const scale = 8; // pixels/day, day zero is Monday
+          const tag = 'pin';
+          function fixture(n, calendars) {
+            return Array.from({length:n}, (_,i) => ({
+              id:i+1, label:'M'+(i%7), day:7*Math.floor(i/7),
+              week:calendars===2 && i%2 ? 6 : 5, note:i%3 ? '' : tag
+            }));
+          }
+          // Human proxy uses pointer coordinates, automation uses command tuples,
+          // agent proxy parses a structured tool call. All target the same stable ID.
+          function input(actor, item, op) {
+            const cmd = {id:item.id};
+            if (op !== 'visual') cmd.day = item.day+5;
+            if (op !== 'semantic') cmd.note = 'revised';
+            if (actor==='pointer') {
+              const p = {dataset:{id:String(item.id)}, x:cmd.day*scale, text:cmd.note};
+              return {id:Number(p.dataset.id), day:Number.isFinite(p.x)?Math.round(p.x/scale):undefined, note:p.text};
+            }
+            if (actor==='command') return Object.fromEntries(Object.entries(cmd));
+            return JSON.parse(encode({tool:'edit',args:cmd})).args;
+          }
+          function native(rows) {
+            return rows.map(r => ({key:r.id,x:r.day*scale,label:r.label,note:r.note}));
+          }
+          function shared(model) {
+            return model.map(({key,t,title,annotation}) => ({key,x:t*scale,label:title,note:annotation}));
+          }
+          function project(r) {
+            return {key:r.id,t:r.day,title:r.label,annotation:r.note};
+          }
+          function preview(treatment, rows, cmd) {
+            // A: integrated domain view, direct intent.
+            if (treatment==='A') return {scene:native(rows),intent:cmd,wire:0};
+            // B: separate full editable scene, convert edited geometry back to domain intent.
+            if (treatment==='B') {
+              const wire = encode(rows.map(project));
+              const scene = shared(JSON.parse(wire)).reverse(); // independent editor order
+              const node = scene.find(s=>s.key===cmd.id);
+              const before = {...node};
+              if (cmd.day!==undefined) node.x = cmd.day*scale;
+              if (cmd.note!==undefined) node.note = cmd.note;
+              const intent = {id:node.key};
+              if (node.x!==before.x) intent.day = Math.round(node.x/scale);
+              if (node.note!==before.note) intent.note = node.note;
+              Object.assign(node,before); // discard provisional overlay pending authority
+              return {scene,intent:reopen(intent),wire:Buffer.byteLength(wire)+Buffer.byteLength(encode(intent))};
+            }
+            // C: embedded reusable renderer, domain controller retains the typed command.
+            return {scene:shared(rows.map(project)),intent:cmd,wire:0};
+          }
+          function commit(store, expected, cmd, linked) {
+            if (!linked) return 'detached';
+            const key = encode([expected,cmd]);
+            if (store.receipt===key) return 'replay';
+            if (store.rev!==expected) return 'conflict';
+            const item = store.rows.find(r=>r.id===cmd.id);
+            if (cmd.day!==undefined) {
+              let d = cmd.day;
+              while (d%7>=item.week) d++;
+              item.day = d;
+            }
+            if (cmd.note!==undefined) item.note = cmd.note;
+            store.rev++;
+            store.receipt=key;
+            return 'applied';
+          }
+          function run(cell) {
+            const {n,calendars,concurrent,linked,op,actor,treatment} = cell;
+            const rows = fixture(n,calendars);
+            const target = rows[n-1];
+            const store = {rows:reopen(rows).reverse(),rev:concurrent?2:1};
+            if (concurrent) store.rows[0].day += 14;
+            const initial = encode(store);
+            const heap = process.memoryUsage().heapUsed;
+            const start = performance.now();
+            const cmd = input(actor,target,op);
+            const {scene,intent,wire} = preview(treatment,rows,cmd);
+            const result = commit(store,1,intent,linked);
+            const ms = performance.now()-start;
+            const delta = process.memoryUsage().heapUsed-heap;
+            assert.equal(result,!linked?'detached':concurrent?'conflict':'applied');
+            assert.equal(encode(intent),encode(cmd));
+            const seen = new Set();
+            for (const s of scene) {
+              const r = rows[s.key-1];
+              assert(r && r.id===s.key && r.label===s.label && r.note===s.note && s.x===r.day*scale);
+              seen.add(s.key);
+            }
+            assert.equal(seen.size,n);
+            assert.equal(scene.length,n);
+            // Independently check all persisted fields following simulated lost acknowledgement.
+            const snapshot = encode(store);
+            const restored = JSON.parse(snapshot);
+            const oracle = JSON.parse(initial);
+            if (linked && !concurrent) {
+              if (op!=='visual') oracle.rows[0].day += calendars===2 ? 5 : 7;
+              if (op!=='semantic') oracle.rows[0].note='revised';
+              oracle.rev++;
+              assert(restored.receipt);
+            } else assert.equal(snapshot,initial);
+            assert.equal(restored.rev,oracle.rev);
+            assert(encode(restored.rows)===encode(oracle.rows),'unexpected schedule or annotation drift');
+            assert.equal(commit(restored,1,intent,linked),result==='applied'?'replay':result);
+            assert.equal(encode(restored),snapshot);
+            return {...cell,result,ms,heapDelta:delta,wire};
+          }
+          const results=[];
+          for (const n of shuffle([30,1000,10000])) {
+            const block=[];
+            for(const calendars of [1,2])
+            for(const concurrent of [false,true])
+            for(const linked of [true,false])
+            for(const op of ['visual','semantic','mixed'])
+            for(const actor of ['pointer','command','tool'])
+            for(const treatment of ['A','B','C'])
+              block.push({n,calendars,concurrent,linked,op,actor,treatment});
+            for (const cell of shuffle(block)) {
+              const row=run(cell);
+              results.push(row);
+              if(process.argv.includes('--rows')) console.log(encode(row));
+            }
+          }
+          assert.equal(results.length,648);
+          const metrics=[];
+          for (const n of [30,1000,10000]) for (const treatment of ['A','B','C']) {
+            const rows=results.filter(r=>r.n===n && r.treatment===treatment);
+            const q=(field,f)=>Number(rows.map(r=>r[field]).sort((a,b)=>a-b)[Math.ceil(rows.length*f)-1].toFixed(3));
+            assert.equal(rows.length,72);
+            metrics.push({n,treatment,cells:rows.length,p50ms:q('ms',.5),p95ms:q('ms',.95),
+              medianHeapDelta:q('heapDelta',.5),medianWireBytes:q('wire',.5)});
+          }
+          const outcomes=Object.fromEntries(['applied','conflict','detached'].map(s=>[s,results.filter(r=>r.result===s).length]));
+          assert.deepEqual(outcomes,{applied:162,conflict:162,detached:324});
+          console.log(encode({seed,node:process.version,cells:results.length,outcomes,metrics,
+            limits:'Synthetic single-run proxies. Heap delta includes GC. No actual UI, users, agent reasoning, native files, durable transactions or product admission. B includes JSON transport and reordering. No causal ranking.'}));
+          JS
+          node architecture.cjs "$SEED" --rows
