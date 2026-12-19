@@ -1,0 +1,84 @@
+name: Synthetic keyboard operator simulation
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/operator-simulation.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  replay:
+    if: github.repository == 'SemperSupra/project-studio' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Exercise public fixtures only in Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --max-time 30 https://raw.githubusercontent.com/SemperSupra/project-studio/e2c09ed58927d3090bdfb7b38fdbeeea61577e5b/replay.cjs -o replay.cjs
+          curl -fsSL --max-time 30 https://raw.githubusercontent.com/SemperSupra/figure-studio/c6f7fa1ffa0a5505406df8afdef5d9cba40e6f75/layout.cjs -o layout.cjs
+          echo '079a198c7298379d8deea18787024e61b2b60fdd50b5f3a15986b64e62bb026f  layout.cjs' | sha256sum -c -
+          echo 'd20c4db6ba95292bd5f79f43825d89d4879b538961b922a9c121c5e446c24290  replay.cjs' | sha256sum -c -
+          node --version
+          node -e "require('node:assert')(Number(process.versions.node.split('.')[0]) >= 22)"
+          node layout.cjs
+          node replay.cjs | tee replay.json | node layout.cjs --pipe
+          npm install --ignore-scripts --no-audit --no-fund --save-exact playwright@1.66.0
+          ./node_modules/.bin/playwright install chromium --only-shell
+          cat > pilot.cjs <<'JS'
+          const { chromium } = require('playwright');
+          const assert = require('node:assert/strict');
+          const { trials } = require('./replay.json');
+          (async()=>{
+           const browser=await chromium.launch();
+           try {
+            let passed=0;
+            for (const [locale,preview,save,conflict] of [['en','Preview','Record','Conflict'],['de','Vorschau','Übernehmen','Konflikt'],['th','ดูตัวอย่าง','บันทึก','ขัดแย้ง']])
+            for (const width of [390,1280]) {
+             const page=await browser.newPage({locale,viewport:{width,height:800},offline:true});
+             const errors=[];
+             page.on('pageerror',e=>errors.push(e.message));
+             for (const rows of trials) for(const competing of [false,true]){
+              const start=performance.now();
+              const day=rows.find(x=>x.id==='A').day;
+              await page.setContent(`<!doctype html><html lang="${locale}"><meta charset=utf-8>
+               <title>Operator simulation</title><body><main>
+               <button id="review">${preview}</button><button id="save" disabled>${save}</button>
+               <output role="status"></output><ol></ol></main>
+               <script type="module">
+               const rows=${JSON.stringify(rows)}, current={A:${competing?9:4},B:6};
+               const show=()=>document.querySelector('ol').replaceChildren(...rows.map(({id})=>{
+                const li=document.createElement('li');li.textContent=id+' '+current[id];return li;}));
+               show();
+               const save=document.querySelector('#save'),out=document.querySelector('output');
+               document.querySelector('#review').onclick=()=>{
+                const next=rows.find(x=>x.id==='A').day;
+                const clash=current.A!==4&&current.A!==next;
+                out.textContent=clash?'${conflict}':current.A===next?'0':'A '+next;
+                save.disabled=clash||current.A===next;
+               };
+               save.onclick=()=>{current.A=rows.find(x=>x.id==='A').day;show();save.disabled=true;};
+               </script></body></html>`,{waitUntil:'load'});
+              const button=name=>page.getByRole('button',{name,exact:true});
+              const check=async a=>assert.deepEqual(await page.getByRole('listitem').allTextContents(),rows.map(x=>x.id+' '+(x.id==='A'?a:6)));
+              await page.keyboard.press('Tab');
+              assert(await button(preview).evaluate(e=>e===document.activeElement));
+              await page.keyboard.press('Enter');
+              await check(competing?9:4);
+              assert.equal(await page.getByRole('status').textContent(),competing?conflict:'A '+day);
+              assert.equal(await button(save).isDisabled(),competing);
+              if(!competing){
+                await page.keyboard.press('Tab');await page.keyboard.press('Enter');await check(day);
+                await button(preview).click();assert.equal(await page.getByRole('status').textContent(),'0');
+                assert(await button(save).isDisabled());
+              }
+              assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+              console.log(JSON.stringify({locale,width,competing,day,ms:Math.round(performance.now()-start)}));passed++;
+             }
+             assert.deepEqual(errors,[]);await page.close();
+            }
+            assert.equal(passed,48);console.log('Synthetic operator simulations passed:',passed);
+           } finally {await browser.close()}
+          })().catch(e=>{console.error(e);process.exitCode=1});
+          JS
+          node pilot.cjs
